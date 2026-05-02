@@ -48,7 +48,7 @@ class RetryConfig:
     initial_delay_seconds: float = 0.1
     max_delay_seconds: float = 5.0
     retryable_status_codes: List[int] = field(default_factory=lambda: [500, 502, 503, 504])
-    retryable_methods: List[str] = field(default_factory=lambda: ["GET", "HEAD", "PUT", "DELETE"])
+    retryable_methods: List[str] = field(default_factory=lambda: ["GET", "HEAD"])
 
 
 @dataclass

@@ -7,6 +7,7 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    FrozenSet,
     List,
     Optional,
     Set,
@@ -25,6 +26,12 @@ from apigateway.middleware.base import (
 from apigateway.config.schema import RetryConfig, RetryBackoffAlgorithm
 
 logger = logging.getLogger(__name__)
+
+SAFE_METHODS: FrozenSet[str] = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
+
+IDEMPOTENT_METHODS: FrozenSet[str] = frozenset({"GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"})
+
+NON_RETRYABLE_EXCEPTIONS: FrozenSet[type] = frozenset()
 
 
 @dataclass
@@ -144,13 +151,43 @@ class RetryPolicy:
         if attempt >= self._config.max_attempts:
             return False
 
-        if method.upper() not in self._config.retryable_methods:
+        method_upper = method.upper()
+        
+        if method_upper not in self._config.retryable_methods:
+            logger.debug(
+                f"Method {method} not in retryable methods {self._config.retryable_methods}, skipping retry"
+            )
             return False
 
+        is_idempotent = method_upper in IDEMPOTENT_METHODS
+        is_safe = method_upper in SAFE_METHODS
+
         if response is not None:
-            return response.status in self._config.retryable_status_codes
+            can_retry_status = response.status in self._config.retryable_status_codes
+            
+            if not is_idempotent and not is_safe:
+                if 400 <= response.status < 500:
+                    logger.debug(
+                        f"Non-idempotent method {method} got client error {response.status}, not retrying"
+                    )
+                    return False
+            
+            return can_retry_status
 
         if exception is not None:
+            if not is_safe:
+                if not is_idempotent:
+                    logger.warning(
+                        f"Non-idempotent method {method} failed with exception, "
+                        f"not retrying to avoid data duplication: {type(exception).__name__}"
+                    )
+                    return False
+                
+                logger.warning(
+                    f"Idempotent but non-safe method {method} failed with exception, "
+                    f"retrying with caution: {type(exception).__name__}"
+                )
+            
             return True
 
         return False

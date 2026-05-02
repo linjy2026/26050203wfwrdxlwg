@@ -55,7 +55,9 @@ class CircuitBreaker:
         self._metrics = CircuitMetrics()
         self._open_time: Optional[float] = None
         self._half_open_permissions: int = 0
-        self._half_open_attempts: int = 0
+        self._half_open_successes: int = 0
+        self._half_open_failures: int = 0
+        self._half_open_total: int = 0
         self._lock = asyncio.Lock()
 
     @property
@@ -86,7 +88,9 @@ class CircuitBreaker:
                 if elapsed >= self._config.sleep_window_seconds:
                     self._state = CircuitState.HALF_OPEN
                     self._half_open_permissions = self._config.half_open_max_requests
-                    self._half_open_attempts = 0
+                    self._half_open_successes = 0
+                    self._half_open_failures = 0
+                    self._half_open_total = self._config.half_open_max_requests
                     logger.info(f"Circuit '{self._name}' transitioning from OPEN to HALF_OPEN")
                     return True
                 return False
@@ -94,7 +98,6 @@ class CircuitBreaker:
             if self._state == CircuitState.HALF_OPEN:
                 if self._half_open_permissions > 0:
                     self._half_open_permissions -= 1
-                    self._half_open_attempts += 1
                     return True
                 return False
             
@@ -106,20 +109,36 @@ class CircuitBreaker:
             self._metrics.total_requests += 1
             
             if self._state == CircuitState.HALF_OPEN:
-                if self._half_open_attempts >= self._config.half_open_max_requests:
-                    self._state = CircuitState.CLOSED
-                    self._metrics.reset()
-                    self._open_time = None
-                    logger.info(f"Circuit '{self._name}' transitioning from HALF_OPEN to CLOSED")
+                self._half_open_successes += 1
+                
+                total_completed = self._half_open_successes + self._half_open_failures
+                
+                if total_completed >= self._half_open_total:
+                    if self._half_open_failures == 0:
+                        self._state = CircuitState.CLOSED
+                        self._metrics.reset()
+                        self._open_time = None
+                        self._half_open_permissions = 0
+                        self._half_open_successes = 0
+                        self._half_open_failures = 0
+                        self._half_open_total = 0
+                        logger.info(f"Circuit '{self._name}' transitioning from HALF_OPEN to CLOSED (all {total_completed} probes successful)")
+                    else:
+                        self._state = CircuitState.OPEN
+                        self._open_time = time.time()
+                        logger.warning(
+                            f"Circuit '{self._name}' transitioning from HALF_OPEN to OPEN "
+                            f"({self._half_open_failures}/{total_completed} probes failed)"
+                        )
 
     async def record_failure(self, status_code: int):
         async with self._lock:
             self._metrics.failure_requests += 1
             self._metrics.total_requests += 1
             
-            if self._metrics.total_requests >= self._config.request_volume_threshold:
-                if self._metrics.error_percentage >= self._config.error_threshold_percentage:
-                    if self._state == CircuitState.CLOSED:
+            if self._state == CircuitState.CLOSED:
+                if self._metrics.total_requests >= self._config.request_volume_threshold:
+                    if self._metrics.error_percentage >= self._config.error_threshold_percentage:
                         self._state = CircuitState.OPEN
                         self._open_time = time.time()
                         logger.warning(
@@ -128,10 +147,17 @@ class CircuitBreaker:
                             f"Threshold: {self._config.error_threshold_percentage}%"
                         )
             
-            if self._state == CircuitState.HALF_OPEN:
+            elif self._state == CircuitState.HALF_OPEN:
+                self._half_open_failures += 1
+                
+                total_completed = self._half_open_successes + self._half_open_failures
+                
                 self._state = CircuitState.OPEN
                 self._open_time = time.time()
-                logger.warning(f"Circuit '{self._name}' transitioning from HALF_OPEN to OPEN (failure in half-open state)")
+                logger.warning(
+                    f"Circuit '{self._name}' transitioning from HALF_OPEN to OPEN "
+                    f"(failure detected at probe {total_completed}/{self._half_open_total})"
+                )
 
     def is_failure_status(self, status_code: int) -> bool:
         return status_code in self._config.failure_status_codes

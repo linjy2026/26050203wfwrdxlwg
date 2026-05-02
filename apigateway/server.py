@@ -1,13 +1,14 @@
 import asyncio
 import logging
 import signal
-from typing import Dict, Optional
+from copy import deepcopy
+from typing import Any, Dict, List, Optional, Set
 from aiohttp import web
 
 from apigateway.config.schema import GatewayConfig, RouteConfig
 from apigateway.config.loader import ConfigLoader
 from apigateway.middleware.chain import MiddlewareChain
-from apigateway.middleware.timeout import TimeoutMiddleware
+from apigateway.middleware.timeout import TimeoutMiddleware, cancel_all_pending_requests
 from apigateway.middleware.circuitbreaker import CircuitBreakerMiddleware
 from apigateway.middleware.ratelimiter import RateLimiterMiddleware
 from apigateway.middleware.retry import RetryMiddleware
@@ -163,11 +164,261 @@ class APIGatewayServer:
         return await handler(request)
 
     def _on_config_change(self, new_config: GatewayConfig):
+        loop = asyncio.get_event_loop()
+        if loop.is_running():
+            asyncio.run_coroutine_threadsafe(
+                self._async_on_config_change(new_config),
+                loop
+            )
+        else:
+            import asyncio
+            asyncio.run(self._async_on_config_change(new_config))
+
+    async def _async_on_config_change(self, new_config: GatewayConfig):
         logger.info("Configuration changed, reloading...")
-        self._config = new_config
-        self._setup_routes()
-        self._setup_middlewares()
-        logger.info("Configuration reloaded successfully")
+        
+        old_config = self._config
+        old_routes = {r.name: r for r in self._router.routes}
+        old_route_chains = dict(self._route_middleware_chains)
+        old_circuit_breakers = dict(self._circuit_breakers)
+        old_rate_limiters = dict(self._rate_limiters)
+        
+        try:
+            self._config = new_config
+            
+            self._update_routes(new_config, old_routes)
+            
+            await self._update_global_middlewares(new_config)
+            
+            await self._update_route_middlewares(new_config, old_route_chains, old_circuit_breakers, old_rate_limiters)
+            
+            logger.info("Configuration reloaded successfully")
+            
+        except Exception as e:
+            logger.error(f"Failed to reload configuration, rolling back: {e}")
+            
+            self._config = old_config
+            
+            self._router.clear_routes()
+            for route in old_routes.values():
+                self._router.add_route(route.route_config)
+            
+            self._route_middleware_chains = old_route_chains
+            self._circuit_breakers = old_circuit_breakers
+            self._rate_limiters = old_rate_limiters
+            
+            logger.warning("Configuration rolled back to previous version")
+            raise
+
+    def _update_routes(self, new_config: GatewayConfig, old_routes: Dict[str, Any]):
+        new_route_names = {rc.name for rc in new_config.routes}
+        old_route_names = set(old_routes.keys())
+        
+        removed_routes = old_route_names - new_route_names
+        for route_name in removed_routes:
+            self._router.remove_route(route_name)
+            logger.info(f"Removed route: {route_name}")
+        
+        for route_config in new_config.routes:
+            if route_config.name in old_routes:
+                old_route = old_routes[route_config.name]
+                if (old_route.route_config.path != route_config.path or
+                    old_route.route_config.target_url != route_config.target_url or
+                    old_route.route_config.methods != route_config.methods or
+                    old_route.route_config.strip_prefix != route_config.strip_prefix):
+                    self._router.remove_route(route_config.name)
+                    self._router.add_route(route_config)
+                    logger.info(f"Updated route: {route_config.name}")
+            else:
+                self._router.add_route(route_config)
+                logger.info(f"Added route: {route_config.name}")
+
+    async def _update_global_middlewares(self, new_config: GatewayConfig):
+        new_chain = MiddlewareChain()
+        
+        if new_config.stats and new_config.stats.enabled:
+            if self._stats_middleware is not None:
+                self._stats_middleware.update_config(new_config.stats)
+                new_chain.add(self._stats_middleware)
+                logger.info("Updated stats middleware (global)")
+            else:
+                collector = MetricsCollector(new_config.stats)
+                collector.add_reporter(LoggingReporter())
+                self._stats_middleware = StatsMiddleware(new_config.stats, collector)
+                new_chain.add(self._stats_middleware)
+                logger.info("Added stats middleware (global)")
+                await self._stats_middleware.start()
+        
+        if new_config.global_timeout and new_config.global_timeout.enabled:
+            found = False
+            for mw in self._global_middleware_chain.get_middlewares():
+                if mw.name == "timeout":
+                    mw.update_config(new_config.global_timeout)
+                    new_chain.add(mw)
+                    found = True
+                    logger.info("Updated timeout middleware (global)")
+                    break
+            if not found:
+                new_chain.add(TimeoutMiddleware(new_config.global_timeout))
+                logger.info("Added timeout middleware (global)")
+        
+        if new_config.global_circuit_breaker and new_config.global_circuit_breaker.enabled:
+            if "global" in self._circuit_breakers:
+                cb_mw = self._circuit_breakers["global"]
+                cb_mw.update_config(new_config.global_circuit_breaker)
+                new_chain.add(cb_mw)
+                logger.info("Updated circuit breaker middleware (global)")
+            else:
+                cb_mw = CircuitBreakerMiddleware(new_config.global_circuit_breaker, "global")
+                new_chain.add(cb_mw)
+                self._circuit_breakers["global"] = cb_mw
+                logger.info("Added circuit breaker middleware (global)")
+        
+        if new_config.global_rate_limiter and new_config.global_rate_limiter.enabled:
+            if "global" in self._rate_limiters:
+                rl_mw = self._rate_limiters["global"]
+                rl_mw.update_config(new_config.global_rate_limiter)
+                new_chain.add(rl_mw)
+                logger.info("Updated rate limiter middleware (global)")
+            else:
+                rl_mw = RateLimiterMiddleware(new_config.global_rate_limiter)
+                new_chain.add(rl_mw)
+                self._rate_limiters["global"] = rl_mw
+                logger.info("Added rate limiter middleware (global)")
+        
+        if new_config.global_retry and new_config.global_retry.enabled:
+            found = False
+            for mw in self._global_middleware_chain.get_middlewares():
+                if mw.name == "retry":
+                    mw.update_config(new_config.global_retry)
+                    new_chain.add(mw)
+                    found = True
+                    logger.info("Updated retry middleware (global)")
+                    break
+            if not found:
+                new_chain.add(RetryMiddleware(new_config.global_retry))
+                logger.info("Added retry middleware (global)")
+        
+        self._global_middleware_chain = new_chain
+        logger.info(f"Updated global middleware chain with {new_chain.middleware_count} middlewares")
+
+    async def _update_route_middlewares(
+        self,
+        new_config: GatewayConfig,
+        old_route_chains: Dict[str, MiddlewareChain],
+        old_circuit_breakers: Dict[str, CircuitBreakerMiddleware],
+        old_rate_limiters: Dict[str, RateLimiterMiddleware],
+    ):
+        new_route_names = {rc.name for rc in new_config.routes}
+        old_route_names = set(old_route_chains.keys())
+        
+        removed_routes = old_route_names - new_route_names
+        for route_name in removed_routes:
+            self._route_middleware_chains.pop(route_name, None)
+            self._circuit_breakers.pop(route_name, None)
+            self._rate_limiters.pop(route_name, None)
+            logger.info(f"Removed middlewares for route: {route_name}")
+        
+        for route_config in new_config.routes:
+            route_name = route_config.name
+            has_middlewares = False
+            
+            if route_config.timeout or route_config.circuit_breaker or \
+               route_config.rate_limiter or route_config.retry:
+                
+                if route_name in old_route_chains:
+                    old_chain = old_route_chains[route_name]
+                    new_chain = MiddlewareChain()
+                    
+                    if route_config.timeout and route_config.timeout.enabled:
+                        found = False
+                        for mw in old_chain.get_middlewares():
+                            if mw.name == "timeout":
+                                mw.update_config(route_config.timeout)
+                                new_chain.add(mw)
+                                found = True
+                                logger.info(f"Updated timeout middleware for route: {route_name}")
+                                break
+                        if not found:
+                            new_chain.add(TimeoutMiddleware(route_config.timeout))
+                            logger.info(f"Added timeout middleware for route: {route_name}")
+                    
+                    if route_config.circuit_breaker and route_config.circuit_breaker.enabled:
+                        if route_name in old_circuit_breakers:
+                            cb_mw = old_circuit_breakers[route_name]
+                            cb_mw.update_config(route_config.circuit_breaker)
+                            new_chain.add(cb_mw)
+                            self._circuit_breakers[route_name] = cb_mw
+                            logger.info(f"Updated circuit breaker middleware for route: {route_name}")
+                        else:
+                            cb_mw = CircuitBreakerMiddleware(route_config.circuit_breaker, route_name)
+                            new_chain.add(cb_mw)
+                            self._circuit_breakers[route_name] = cb_mw
+                            logger.info(f"Added circuit breaker middleware for route: {route_name}")
+                    
+                    if route_config.rate_limiter and route_config.rate_limiter.enabled:
+                        if route_name in old_rate_limiters:
+                            rl_mw = old_rate_limiters[route_name]
+                            rl_mw.update_config(route_config.rate_limiter)
+                            new_chain.add(rl_mw)
+                            self._rate_limiters[route_name] = rl_mw
+                            logger.info(f"Updated rate limiter middleware for route: {route_name}")
+                        else:
+                            rl_mw = RateLimiterMiddleware(route_config.rate_limiter)
+                            new_chain.add(rl_mw)
+                            self._rate_limiters[route_name] = rl_mw
+                            logger.info(f"Added rate limiter middleware for route: {route_name}")
+                    
+                    if route_config.retry and route_config.retry.enabled:
+                        found = False
+                        for mw in old_chain.get_middlewares():
+                            if mw.name == "retry":
+                                mw.update_config(route_config.retry)
+                                new_chain.add(mw)
+                                found = True
+                                logger.info(f"Updated retry middleware for route: {route_name}")
+                                break
+                        if not found:
+                            new_chain.add(RetryMiddleware(route_config.retry))
+                            logger.info(f"Added retry middleware for route: {route_name}")
+                    
+                    if new_chain.middleware_count > 0:
+                        self._route_middleware_chains[route_name] = new_chain
+                        has_middlewares = True
+                else:
+                    new_chain = MiddlewareChain()
+                    
+                    if route_config.timeout and route_config.timeout.enabled:
+                        new_chain.add(TimeoutMiddleware(route_config.timeout))
+                        logger.info(f"Added timeout middleware for route: {route_name}")
+                    
+                    if route_config.circuit_breaker and route_config.circuit_breaker.enabled:
+                        cb_mw = CircuitBreakerMiddleware(route_config.circuit_breaker, route_name)
+                        new_chain.add(cb_mw)
+                        self._circuit_breakers[route_name] = cb_mw
+                        logger.info(f"Added circuit breaker middleware for route: {route_name}")
+                    
+                    if route_config.rate_limiter and route_config.rate_limiter.enabled:
+                        rl_mw = RateLimiterMiddleware(route_config.rate_limiter)
+                        new_chain.add(rl_mw)
+                        self._rate_limiters[route_name] = rl_mw
+                        logger.info(f"Added rate limiter middleware for route: {route_name}")
+                    
+                    if route_config.retry and route_config.retry.enabled:
+                        new_chain.add(RetryMiddleware(route_config.retry))
+                        logger.info(f"Added retry middleware for route: {route_name}")
+                    
+                    if new_chain.middleware_count > 0:
+                        self._route_middleware_chains[route_name] = new_chain
+                        has_middlewares = True
+            
+            if not has_middlewares and route_name in self._route_middleware_chains:
+                self._route_middleware_chains.pop(route_name, None)
+                self._circuit_breakers.pop(route_name, None)
+                self._rate_limiters.pop(route_name, None)
+                logger.info(f"Removed middlewares for route (disabled): {route_name}")
+        
+        logger.info(f"Updated {len(self._route_middleware_chains)} route-specific middleware chains")
 
     async def start(self):
         self._setup_logging()
