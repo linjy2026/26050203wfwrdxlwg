@@ -106,6 +106,8 @@ class RetryPolicy:
         self._config = config
         self._metrics = RetryMetrics()
         self._backoff_strategy = self._create_backoff_strategy(config)
+        self._start_time: Optional[float] = None
+        self._total_elapsed: float = 0.0
 
     @property
     def metrics(self) -> RetryMetrics:
@@ -141,6 +143,46 @@ class RetryPolicy:
                 max_delay_seconds=config.max_delay_seconds,
             )
 
+    def start_retry_cycle(self):
+        self._start_time = time.time()
+        self._total_elapsed = 0.0
+
+    def _calculate_max_total_time(self) -> float:
+        max_attempts = self._config.max_attempts
+        initial_delay = self._config.initial_delay_seconds
+        max_delay = self._config.max_delay_seconds
+        
+        if self._config.backoff_algorithm == RetryBackoffAlgorithm.EXPONENTIAL:
+            total_delay = 0.0
+            current_delay = initial_delay
+            for i in range(max_attempts - 1):
+                total_delay += min(current_delay, max_delay)
+                current_delay *= 2.0
+            return total_delay + (max_attempts * 30.0)
+        elif self._config.backoff_algorithm == RetryBackoffAlgorithm.LINEAR:
+            total_delay = 0.0
+            for i in range(max_attempts - 1):
+                total_delay += min(initial_delay + i * 0.1, max_delay)
+            return total_delay + (max_attempts * 30.0)
+        else:
+            return (max_attempts - 1) * min(initial_delay, max_delay) + (max_attempts * 30.0)
+
+    def _check_total_timeout(self, attempt: int) -> bool:
+        if self._start_time is None:
+            return True
+        
+        elapsed = time.time() - self._start_time
+        max_total_time = self._calculate_max_total_time()
+        
+        if elapsed >= max_total_time:
+            logger.warning(
+                f"Total retry time ({elapsed:.2f}s) exceeded maximum ({max_total_time:.2f}s), "
+                f"stopping retries at attempt {attempt}"
+            )
+            return False
+        
+        return True
+
     def should_retry(
         self,
         attempt: int,
@@ -149,6 +191,10 @@ class RetryPolicy:
         method: str,
     ) -> bool:
         if attempt >= self._config.max_attempts:
+            logger.debug(f"Max attempts ({self._config.max_attempts}) reached, stopping retries")
+            return False
+
+        if not self._check_total_timeout(attempt):
             return False
 
         method_upper = method.upper()
@@ -161,6 +207,13 @@ class RetryPolicy:
 
         is_idempotent = method_upper in IDEMPOTENT_METHODS
         is_safe = method_upper in SAFE_METHODS
+
+        if exception is not None:
+            if isinstance(exception, asyncio.TimeoutError):
+                logger.warning(
+                    f"Timeout error on attempt {attempt}, "
+                    f"checking if should retry: method={method}, is_idempotent={is_idempotent}"
+                )
 
         if response is not None:
             can_retry_status = response.status in self._config.retryable_status_codes
@@ -195,6 +248,7 @@ class RetryPolicy:
     async def wait(self, attempt: int):
         delay = self._backoff_strategy.get_delay(attempt)
         if delay > 0:
+            logger.debug(f"Waiting {delay:.2f}s before retry attempt {attempt + 1}")
             await asyncio.sleep(delay)
 
     def record_attempt(self, success: bool):
@@ -234,7 +288,9 @@ class RetryMiddleware(BaseMiddleware):
         if not self.enabled:
             return await handler(request)
 
-        self._retry_policy.record_request()
+        request_policy = RetryPolicy(self._config)
+        request_policy.record_request()
+        request_policy.start_retry_cycle()
         
         method = request.method
         last_exception: Optional[Exception] = None
@@ -249,25 +305,28 @@ class RetryMiddleware(BaseMiddleware):
                 response = await handler(request)
                 last_response = response
 
-                if not self._retry_policy.should_retry(
+                if not request_policy.should_retry(
                     attempt=attempt,
                     response=response,
                     exception=None,
                     method=method,
                 ):
                     if attempt > 1:
+                        request_policy.record_attempt(success=True)
                         self._retry_policy.record_attempt(success=True)
                     return response
                 
+                request_policy.record_attempt(success=False)
                 self._retry_policy.record_attempt(success=False)
                 logger.warning(f"Retry attempt {attempt} failed with status {response.status}")
                 
             except Exception as e:
                 last_exception = e
+                request_policy.record_attempt(success=False)
                 self._retry_policy.record_attempt(success=False)
                 logger.error(f"Retry attempt {attempt} failed with exception: {e}")
 
-                if not self._retry_policy.should_retry(
+                if not request_policy.should_retry(
                     attempt=attempt,
                     response=None,
                     exception=e,
@@ -287,4 +346,4 @@ class RetryMiddleware(BaseMiddleware):
                     content_type="text/plain"
                 )
 
-            await self._retry_policy.wait(attempt)
+            await request_policy.wait(attempt)
