@@ -1,0 +1,139 @@
+server:
+  host: 0.0.0.0
+  port: 8080
+  workers: 1
+
+global_circuit_breaker:
+  enabled: true
+  error_threshold_percentage: 50.0
+  request_volume_threshold: 10
+  sleep_window_seconds: 5.0
+  half_open_max_requests: 3
+  failure_status_codes:
+    - 500
+    - 502
+    - 503
+    - 504
+
+global_rate_limiter:
+  enabled: true
+  algorithm: token_bucket
+  rate: 100.0
+  capacity: 100
+  burst: 10
+
+global_retry:
+  enabled: true
+  max_attempts: 3
+  backoff_algorithm: exponential
+  initial_delay_seconds: 0.1
+  max_delay_seconds: 5.0
+  retryable_status_codes:
+    - 500
+    - 502
+    - 503
+    - 504
+  retryable_methods:
+    - GET
+    - HEAD
+    - PUT
+    - DELETE
+
+global_timeout:
+  enabled: true
+  total_timeout_seconds: 30.0
+  connect_timeout_seconds: 5.0
+  read_timeout_seconds: 10.0
+
+stats:
+  enabled: true
+  report_interval_seconds: 60.0
+  metrics_prefix: apigateway
+
+routes:
+  - name: users_service
+    path: /api/users
+    target_url: http://localhost:8081/api/users
+    methods:
+      - GET
+      - POST
+      - PUT
+      - DELETE
+    strip_prefix: false
+    circuit_breaker:
+      enabled: true
+      error_threshold_percentage: 30.0
+      request_volume_threshold: 5
+      sleep_window_seconds: 10.0
+      half_open_max_requests: 2
+      failure_status_codes:
+        - 500
+        - 502
+        - 503
+        - 504
+    rate_limiter:
+      enabled: true
+      algorithm: token_bucket
+      rate: 50.0
+      capacity: 50
+      burst: 5
+    retry:
+      enabled: true
+      max_attempts: 2
+      backoff_algorithm: fixed
+      initial_delay_seconds: 0.5
+      max_delay_seconds: 2.0
+      retryable_status_codes:
+        - 500
+        - 503
+      retryable_methods:
+        - GET
+        - HEAD
+    timeout:
+      enabled: true
+      total_timeout_seconds: 10.0
+      connect_timeout_seconds: 2.0
+      read_timeout_seconds: 5.0
+
+  - name: orders_service
+    path: /api/orders
+    target_url: http://localhost:8082/api/orders
+    methods:
+      - GET
+      - POST
+      - PUT
+      - DELETE
+    strip_prefix: false
+    rate_limiter:
+      enabled: true
+      algorithm: leaky_bucket
+      rate: 20.0
+      capacity: 50
+      burst: 10
+
+  - name: health_check
+    path: /health
+    target_url: http://localhost:8080/internal/health
+    methods:
+      - GET
+    strip_prefix: false
+    circuit_breaker:
+      enabled: false
+    rate_limiter:
+      enabled: false
+    retry:
+      enabled: false
+    timeout:
+      enabled: true
+      total_timeout_seconds: 5.0
+      connect_timeout_seconds: 1.0
+      read_timeout_seconds: 2.0
+
+  - name: dynamic_path
+    path: /api/resources/{id}
+    target_url: http://localhost:8083/api/resources
+    methods:
+      - GET
+      - PUT
+      - DELETE
+    strip_prefix: true
