@@ -21,6 +21,8 @@ from apigateway.middleware.base import GatewayContext
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_CLOSE_TIMEOUT_SECONDS = 30.0
+
 
 @dataclass
 class TargetURL:
@@ -117,6 +119,10 @@ class Router:
         self._routes: List[Route] = []
         self._named_routes: Dict[str, Route] = {}
         self._client_session: Optional[ClientSession] = None
+        self._in_flight_requests: int = 0
+        self._in_flight_lock = asyncio.Lock()
+        self._in_flight_condition: Optional[asyncio.Condition] = None
+        self._closing: bool = False
 
     def add_route(self, route_config: RouteConfig):
         path_pattern = self._compile_path_pattern(route_config.path)
@@ -181,86 +187,118 @@ class Router:
         
         return re.compile(pattern)
 
+    async def _increment_in_flight(self) -> bool:
+        async with self._in_flight_lock:
+            if self._closing:
+                return False
+            self._in_flight_requests += 1
+            return True
+
+    async def _decrement_in_flight(self):
+        async with self._in_flight_lock:
+            self._in_flight_requests -= 1
+            if self._in_flight_requests <= 0 and self._in_flight_condition:
+                self._in_flight_condition.notify_all()
+
+    @property
+    def in_flight_count(self) -> int:
+        return self._in_flight_requests
+
+    @property
+    def is_closing(self) -> bool:
+        return self._closing
+
     async def forward(
         self,
         request: web.Request,
         route_match: RouteMatch,
         context: GatewayContext,
     ) -> web.Response:
-        if self._client_session is None:
-            self._client_session = ClientSession()
-        
-        route = route_match.route
-        
-        target_path = route.build_target_path(request.path, route_match.path_match)
-        
-        query_string = request.query_string
-        if route.target.query:
-            if query_string:
-                query_string = f"{route.target.query}&{query_string}"
-            else:
-                query_string = route.target.query
-        
-        target_url = route.target.build_url(target_path, query_string)
-        
-        headers = self._prepare_headers(request)
-        
-        timeout_config = None
-        if route.route_config.timeout:
-            timeout_config = ClientTimeout(
-                total=route.route_config.timeout.total_timeout_seconds,
-                connect=route.route_config.timeout.connect_timeout_seconds,
-            )
-        elif context.metadata.get("connect_timeout") or context.metadata.get("read_timeout"):
-            timeout_config = ClientTimeout(
-                connect=context.metadata.get("connect_timeout", 5.0),
-                sock_read=context.metadata.get("read_timeout", 10.0),
+        if not await self._increment_in_flight():
+            logger.warning(f"Router is closing, rejecting request: {request.path}")
+            return web.Response(
+                status=503,
+                text="Service Unavailable - Router is shutting down",
+                content_type="text/plain"
             )
         
         try:
-            body = await request.read()
+            if self._client_session is None:
+                self._client_session = ClientSession()
             
-            logger.debug(f"Forwarding {request.method} {request.path} -> {target_url}")
+            route = route_match.route
             
-            async with self._client_session.request(
-                method=request.method,
-                url=target_url,
-                headers=headers,
-                data=body if body else None,
-                timeout=timeout_config,
-                allow_redirects=False,
-            ) as resp:
-                response_headers = self._prepare_response_headers(resp.headers)
-                
-                response_body = await resp.read()
-                
-                return web.Response(
-                    status=resp.status,
-                    headers=response_headers,
-                    body=response_body,
+            target_path = route.build_target_path(request.path, route_match.path_match)
+            
+            query_string = request.query_string
+            if route.target.query:
+                if query_string:
+                    query_string = f"{route.target.query}&{query_string}"
+                else:
+                    query_string = route.target.query
+            
+            target_url = route.target.build_url(target_path, query_string)
+            
+            headers = self._prepare_headers(request)
+            
+            timeout_config = None
+            if route.route_config.timeout:
+                timeout_config = ClientTimeout(
+                    total=route.route_config.timeout.total_timeout_seconds,
+                    connect=route.route_config.timeout.connect_timeout_seconds,
                 )
+            elif context.metadata.get("connect_timeout") or context.metadata.get("read_timeout"):
+                timeout_config = ClientTimeout(
+                    connect=context.metadata.get("connect_timeout", 5.0),
+                    sock_read=context.metadata.get("read_timeout", 10.0),
+                )
+            
+            try:
+                body = await request.read()
                 
-        except asyncio.TimeoutError:
-            logger.error(f"Timeout forwarding to {target_url}")
-            return web.Response(
-                status=504,
-                text="Gateway Timeout",
-                content_type="text/plain"
-            )
-        except ClientError as e:
-            logger.error(f"Client error forwarding to {target_url}: {e}")
-            return web.Response(
-                status=502,
-                text="Bad Gateway",
-                content_type="text/plain"
-            )
-        except Exception as e:
-            logger.error(f"Error forwarding to {target_url}: {e}")
-            return web.Response(
-                status=500,
-                text="Internal Server Error",
-                content_type="text/plain"
-            )
+                logger.debug(f"Forwarding {request.method} {request.path} -> {target_url}")
+                
+                async with self._client_session.request(
+                    method=request.method,
+                    url=target_url,
+                    headers=headers,
+                    data=body if body else None,
+                    timeout=timeout_config,
+                    allow_redirects=False,
+                ) as resp:
+                    response_headers = self._prepare_response_headers(resp.headers)
+                    
+                    response_body = await resp.read()
+                    
+                    return web.Response(
+                        status=resp.status,
+                        headers=response_headers,
+                        body=response_body,
+                    )
+                    
+            except asyncio.TimeoutError:
+                logger.error(f"Timeout forwarding to {target_url}")
+                return web.Response(
+                    status=504,
+                    text="Gateway Timeout",
+                    content_type="text/plain"
+                )
+            except ClientError as e:
+                logger.error(f"Client error forwarding to {target_url}: {e}")
+                return web.Response(
+                    status=502,
+                    text="Bad Gateway",
+                    content_type="text/plain"
+                )
+            except Exception as e:
+                logger.error(f"Error forwarding to {target_url}: {e}")
+                return web.Response(
+                    status=500,
+                    text="Internal Server Error",
+                    content_type="text/plain"
+                )
+        finally:
+            await self._decrement_in_flight()
 
     def _prepare_headers(self, request: web.Request) -> Dict[str, str]:
         headers = {}
@@ -300,11 +338,39 @@ class Router:
         
         return headers
 
-    async def close(self):
-        if self._client_session:
-            await self._client_session.close()
-            self._client_session = None
-            logger.info("Closed router client session")
+    async def close(self, timeout: float = DEFAULT_CLOSE_TIMEOUT_SECONDS):
+        async with self._in_flight_lock:
+            if self._closing:
+                return
+            self._closing = True
+            logger.info(f"Router starting graceful shutdown, in-flight requests: {self._in_flight_requests}")
+        
+        if self._in_flight_condition is None:
+            self._in_flight_condition = asyncio.Condition(self._in_flight_lock)
+        
+        try:
+            async with self._in_flight_condition:
+                if self._in_flight_requests > 0:
+                    logger.info(f"Waiting for {self._in_flight_requests} in-flight requests to complete...")
+                    try:
+                        await asyncio.wait_for(
+                            self._in_flight_condition.wait_for(
+                                lambda: self._in_flight_requests <= 0
+                            ),
+                            timeout=timeout
+                        )
+                        logger.info("All in-flight requests completed")
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            f"Timeout waiting for in-flight requests ({self._in_flight_requests} remaining)"
+                        )
+        except Exception as e:
+            logger.error(f"Error during graceful shutdown: {e}")
+        finally:
+            if self._client_session:
+                await self._client_session.close()
+                self._client_session = None
+                logger.info("Closed router client session")
 
     @property
     def routes(self) -> List[Route]:

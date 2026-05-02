@@ -34,6 +34,8 @@ class APIGatewayServer:
         self._site: Optional[web.TCPSite] = None
         self._running = False
         self._shutdown_event: Optional[asyncio.Event] = None
+        self._healthy: bool = True
+        self._ready: bool = False
 
     @property
     def config(self) -> Optional[GatewayConfig]:
@@ -127,9 +129,53 @@ class APIGatewayServer:
         logger.info(f"Setup global middleware chain with {self._global_middleware_chain.middleware_count} middlewares")
         logger.info(f"Setup {len(self._route_middleware_chains)} route-specific middleware chains")
 
+    async def _handle_health(self, request: web.Request) -> web.Response:
+        status = "healthy" if self._healthy else "unhealthy"
+        return web.Response(
+            status=200 if self._healthy else 503,
+            text=f"Status: {status}",
+            content_type="text/plain"
+        )
+
+    async def _handle_ready(self, request: web.Request) -> web.Response:
+        if self._ready:
+            return web.Response(
+                status=200,
+                text="Status: ready",
+                content_type="text/plain"
+            )
+        else:
+            return web.Response(
+                status=503,
+                text="Status: not ready",
+                content_type="text/plain"
+            )
+
+    async def _handle_status(self, request: web.Request) -> web.Response:
+        import json
+        status_info = {
+            "healthy": self._healthy,
+            "ready": self._ready,
+            "running": self._running,
+            "in_flight_requests": self._router.in_flight_count,
+            "is_closing": self._router.is_closing,
+        }
+        return web.Response(
+            status=200,
+            text=json.dumps(status_info, indent=2),
+            content_type="application/json"
+        )
+
     def _setup_app(self):
         self._app = web.Application()
         self._app["gateway_server"] = self
+        
+        self._app.router.add_route("GET", "/health", self._handle_health)
+        self._app.router.add_route("HEAD", "/health", self._handle_health)
+        self._app.router.add_route("GET", "/ready", self._handle_ready)
+        self._app.router.add_route("HEAD", "/ready", self._handle_ready)
+        self._app.router.add_route("GET", "/status", self._handle_status)
+        
         self._app.router.add_route("*", "/{tail:.*}", self._handle_request)
 
     async def _handle_request(self, request: web.Request) -> web.Response:
@@ -424,6 +470,9 @@ class APIGatewayServer:
         self._setup_logging()
         logger.info("Starting API Gateway Server...")
 
+        self._healthy = True
+        self._ready = False
+
         self._load_config()
         self._setup_routes()
         self._setup_middlewares()
@@ -449,6 +498,7 @@ class APIGatewayServer:
         await self._site.start()
 
         self._running = True
+        self._ready = True
         self._shutdown_event = asyncio.Event()
 
         logger.info(f"API Gateway Server started on {server_config.host}:{server_config.port}")
@@ -464,6 +514,8 @@ class APIGatewayServer:
 
         logger.info("Stopping API Gateway Server...")
 
+        self._ready = False
+
         self._config_loader.stop_hot_reload()
 
         if self._stats_middleware:
@@ -475,6 +527,7 @@ class APIGatewayServer:
             await self._runner.cleanup()
 
         self._running = False
+        self._healthy = False
 
         if self._shutdown_event:
             self._shutdown_event.set()
