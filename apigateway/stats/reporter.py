@@ -173,11 +173,13 @@ class MetricsCollector:
     def __init__(self, config: Optional[StatsConfig] = None):
         self._config = config or StatsConfig()
         self._enabled = self._config.enabled
-        self._metrics_buffer: List[RequestMetrics] = []
+        self._metrics_queue: Optional[asyncio.Queue] = None
         self._aggregated_metrics = AggregatedMetrics()
         self._reporters: List[MetricsReporter] = []
         self._report_task: Optional[asyncio.Task] = None
-        self._lock = asyncio.Lock()
+        self._consumer_task: Optional[asyncio.Task] = None
+        self._aggregate_lock = asyncio.Lock()
+        self._running = False
 
     @property
     def enabled(self) -> bool:
@@ -200,43 +202,93 @@ class MetricsCollector:
             self._reporters.remove(reporter)
 
     async def collect(self, metrics: RequestMetrics):
-        if not self._enabled:
+        if not self._enabled or not self._running:
             return
         
-        async with self._lock:
-            self._metrics_buffer.append(metrics)
-            self._aggregated_metrics.record(metrics)
+        if self._metrics_queue is None:
+            return
+        
+        try:
+            self._metrics_queue.put_nowait(metrics)
+        except asyncio.QueueFull:
+            logger.warning("Metrics queue is full, dropping metrics")
+
+    async def _consume_metrics(self):
+        if self._metrics_queue is None:
+            return
+        
+        while self._running:
+            try:
+                batch = []
+                try:
+                    while len(batch) < 100:
+                        metrics = await asyncio.wait_for(
+                            self._metrics_queue.get(),
+                            timeout=0.1
+                        )
+                        batch.append(metrics)
+                except asyncio.TimeoutError:
+                    pass
+                
+                if batch:
+                    async with self._aggregate_lock:
+                        for metrics in batch:
+                            self._aggregated_metrics.record(metrics)
+                    
+                    for metrics in batch:
+                        self._metrics_queue.task_done()
+                        
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error consuming metrics: {e}")
 
     async def report(self):
         if not self._enabled:
             return
         
-        async with self._lock:
-            if len(self._reporters) == 0:
-                return
-            
-            prefix = self._config.metrics_prefix
-            
-            for reporter in self._reporters:
-                try:
-                    await reporter.report(self._aggregated_metrics, prefix)
-                except Exception as e:
-                    logger.error(f"Error in metrics reporter {type(reporter).__name__}: {e}")
-            
-            self._aggregated_metrics.reset()
+        if len(self._reporters) == 0:
+            return
+        
+        async with self._aggregate_lock:
+            aggregated = self._aggregated_metrics
+            self._aggregated_metrics = AggregatedMetrics()
+        
+        prefix = self._config.metrics_prefix
+        
+        for reporter in self._reporters:
+            try:
+                await reporter.report(aggregated, prefix)
+            except Exception as e:
+                logger.error(f"Error in metrics reporter {type(reporter).__name__}: {e}")
 
     async def start(self):
         if not self._enabled:
             return
         
+        self._metrics_queue = asyncio.Queue(maxsize=10000)
+        self._running = True
+        
         for reporter in self._reporters:
             await reporter.start()
+        
+        self._consumer_task = asyncio.create_task(self._consume_metrics())
+        logger.info("Started metrics consumer task")
         
         if self._config.report_interval_seconds > 0:
             self._report_task = asyncio.create_task(self._periodic_report())
             logger.info(f"Started periodic metrics reporting with interval {self._config.report_interval_seconds}s")
 
     async def stop(self):
+        self._running = False
+        
+        if self._consumer_task:
+            self._consumer_task.cancel()
+            try:
+                await self._consumer_task
+            except asyncio.CancelledError:
+                pass
+        
         if self._report_task:
             self._report_task.cancel()
             try:
@@ -244,13 +296,26 @@ class MetricsCollector:
             except asyncio.CancelledError:
                 pass
         
+        if self._metrics_queue and not self._metrics_queue.empty():
+            logger.info(f"Processing remaining {self._metrics_queue.qsize()} metrics before shutdown")
+            async with self._aggregate_lock:
+                while not self._metrics_queue.empty():
+                    try:
+                        metrics = self._metrics_queue.get_nowait()
+                        self._aggregated_metrics.record(metrics)
+                    except asyncio.QueueEmpty:
+                        break
+        
+        if self._metrics_queue and self._aggregated_metrics.total_requests > 0:
+            await self.report()
+        
         for reporter in self._reporters:
             await reporter.stop()
         
         logger.info("Stopped metrics collector")
 
     async def _periodic_report(self):
-        while True:
+        while self._running:
             try:
                 await asyncio.sleep(self._config.report_interval_seconds)
                 await self.report()
